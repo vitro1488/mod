@@ -24,7 +24,7 @@ public class VillageData extends SavedData {
         public boolean abandoned, hadVillagers, fenceDone, officeDone, bunkerDone, evac;
         public int fenceIdx, officeIdx, bunkerIdx, zeroChecks;
         public int officeY = NONE, bunkerY = NONE;
-        public int houses, houseIdx, houseY = NONE;
+        public int houses, houseIdx, houseY = NONE, bunkerD = 15;
         // не сохраняется
         public boolean siege;
         public int armyStart, calm;
@@ -47,6 +47,7 @@ public class VillageData extends SavedData {
             t.putInt("bi", bunkerIdx);
             t.putInt("oy", officeY);
             t.putInt("by", bunkerY);
+            t.putInt("bdp", bunkerD);
             t.putInt("hs", houses);
             t.putInt("hix", houseIdx);
             t.putInt("hy", houseY);
@@ -69,6 +70,7 @@ public class VillageData extends SavedData {
             v.bunkerIdx = t.getInt("bi");
             v.officeY = t.getInt("oy");
             v.bunkerY = t.getInt("by");
+            v.bunkerD = t.contains("bdp") ? t.getInt("bdp") : 15;
             v.houses = t.getInt("hs");
             v.houseIdx = t.getInt("hix");
             v.houseY = t.contains("hy") ? t.getInt("hy") : NONE;

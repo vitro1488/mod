@@ -1,17 +1,24 @@
 package com.smartvillages;
-import net.minecraft.util.RandomSource;
 
 import com.smartvillages.VillageData.Village;
 import net.minecraft.ChatFormatting;
 import net.minecraft.core.BlockPos;
+import net.minecraft.core.Vec3i;
+import net.minecraft.resources.ResourceLocation;
+import net.minecraft.world.level.levelgen.structure.templatesystem.StructurePlaceSettings;
+import net.minecraft.world.level.levelgen.structure.templatesystem.StructureTemplate;
+import com.mojang.logging.LogUtils;
+import org.slf4j.Logger;
 import net.minecraft.core.Direction;
 import net.minecraft.core.component.DataComponents;
 import net.minecraft.core.particles.ParticleTypes;
+import net.minecraft.nbt.CompoundTag;
 import net.minecraft.network.chat.Component;
 import net.minecraft.server.level.ServerLevel;
 import net.minecraft.server.level.ServerPlayer;
 import net.minecraft.sounds.SoundEvents;
 import net.minecraft.sounds.SoundSource;
+import net.minecraft.util.RandomSource;
 import net.minecraft.tags.BlockTags;
 import net.minecraft.world.InteractionHand;
 import net.minecraft.world.Container;
@@ -48,6 +55,7 @@ import java.util.*;
 
 public class VillageEvents {
     private static final int NONE = VillageData.NONE;
+    private static final Logger LOG = LogUtils.getLogger();
     private final Map<String, Blueprints.Plan> plans = new HashMap<>();
     private final List<Chat> chats = new ArrayList<>();
     private final Map<UUID, Long> chestCd = new HashMap<>();
@@ -60,16 +68,16 @@ public class VillageEvents {
     @SubscribeEvent
     public void onLevelTick(TickEvent.LevelTickEvent e) {
         if (e.phase != TickEvent.Phase.END || !(e.level instanceof ServerLevel level)) return;
-        if (level.getGameTime() % 10 == 1) ironDoors(level);
+        if (level.getGameTime() % 10 == 1) { try { ironDoors(level); } catch (Throwable ex) { LOG.error("SmartVillages ironDoors", ex); } }
         if (level.dimension() != Level.OVERWORLD) return;
         long t = level.getGameTime();
         VillageData data = VillageData.get(level);
-        if (t % 100 == 7) discover(level, data);
+        if (t % 100 == 7) { try { discover(level, data); } catch (Throwable ex) { LOG.error("SmartVillages discover", ex); } }
         if (t % 20 == 3) {
-            for (Village v : data.villages) tickVillage(level, v, t);
+            for (Village v : data.villages) { try { tickVillage(level, v, t); } catch (Throwable ex) { LOG.error("SmartVillages tickVillage", ex); } }
             data.setDirty();
         }
-        if (t % 10 == 5) for (Village v : data.villages) if (!v.abandoned) soldiers(level, v, t);
+        if (t % 10 == 5) for (Village v : data.villages) { if (v.abandoned) continue; try { soldiers(level, v, t); } catch (Throwable ex) { LOG.error("SmartVillages soldiers", ex); } }
         Iterator<Chat> it = chats.iterator();
         while (it.hasNext()) {
             Chat c = it.next();
@@ -104,6 +112,17 @@ public class VillageEvents {
             deposit(level, v, new ItemStack(Items.BREAD, 16));
             deposit(level, v, new ItemStack(Items.COOKED_BEEF, 8));
             deposit(level, v, new ItemStack(Items.CARROT, 16));
+            deposit(level, v, new ItemStack(Items.TORCH, 16));
+            deposit(level, v, new ItemStack(Items.COAL, 8));
+            deposit(level, v, new ItemStack(Items.IRON_INGOT, 6));
+            deposit(level, v, new ItemStack(Items.COBBLESTONE, 32));
+            deposit(level, v, new ItemStack(Items.OAK_LOG, 16));
+            deposit(level, v, new ItemStack(Items.ARROW, 16));
+            deposit(level, v, new ItemStack(Items.STONE_PICKAXE));
+            deposit(level, v, new ItemStack(Items.STONE_AXE));
+            deposit(level, v, new ItemStack(Items.WHITE_WOOL, 4));
+            deposit(level, v, new ItemStack(Items.LEATHER, 4));
+            deposit(level, v, new ItemStack(Items.PAPER, 8));
         }
         int have = level.getEntitiesOfClass(Villager.class, box(v, 40), Entity::isAlive).size();
         VillagerProfession[] starters = {VillagerProfession.MASON, VillagerProfession.FARMER, VillagerProfession.BUTCHER,
@@ -185,8 +204,11 @@ public class VillageEvents {
         if (v.bunkerDone && v.bunkerY != NONE) bunkerLogic(level, v, vs, enemies);
 
         if (!v.siege) assignSoldiers(adults, soldiers, Math.max(2, adults.size() / 4));
-        buildStep(level, v, adults, pop);
+        autoJobs(v, adults, sec);
+        buildStep(level, v, adults, pop, t);
         jobs(level, v, adults, t);
+        List<Container> store = chests(level, v);
+        for (Villager x : vs) hunger(level, v, x, store, t);
 
         // --- рождение детей ---
         if (sec % 30 == 0 && !v.siege && adults.size() >= 2 && pop < 80 && takeFood(level, v, 3)) {
@@ -201,43 +223,18 @@ public class VillageEvents {
         if (sec % 8 == 0 && vs.size() >= 2 && level.random.nextFloat() < 0.7F) chat(level, v, vs, pop, t);
     }
 
-    // =================== постройка ===================
-    private void buildStep(ServerLevel level, Village v, List<Villager> adults, int pop) {
+    // =================== постройка (мгновенно и без участия жителей) ===================
+    private void buildStep(ServerLevel level, Village v, List<Villager> adults, int pop, long t) {
         if (v.siege) return;
-        List<Villager> masons = adults.stream().filter(x -> prof(x).equals("mason")).toList();
-        if (masons.isEmpty()) {
-            if (level.getGameTime() % 1200 < 20) {
-                Villager nv = spawnVillager(level, surface(level, v.center.getX() + 3, v.center.getZ() + 3), false);
-                if (nv != null) { setProf(nv, VillagerProfession.MASON); say(level, v.center, "В деревню пришёл каменщик — начнётся стройка."); }
-            }
-            return;
-        }
-        int budget = 8 * Math.min(masons.size(), 5);
-        BlockPos target = null;
-
+        long sec = t / 20;
+        int masons = (int) adults.stream().filter(x -> prof(x).equals("mason")).count();
         int wantHouses = Math.min(Blueprints.HOUSE_SLOTS.length, (pop + 1) / 2);
+
         if (v.houses < wantHouses) {
-            int[] sl = Blueprints.HOUSE_SLOTS[v.houses];
-            BlockPos h0 = v.center.offset(sl[0], 0, sl[1]);
-            if (v.houseY == NONE) {
-                if (!level.hasChunkAt(h0.offset(3, 0, 3))) return;
-                v.houseY = level.getHeight(Heightmap.Types.MOTION_BLOCKING_NO_LEAVES, h0.getX() + 3, h0.getZ() + 3);
-                if (v.houses == 0) say(level, v.center, "Жители начали строить дома — деревня растёт!");
-            }
-            BlockPos ho = new BlockPos(h0.getX(), v.houseY, h0.getZ());
-            String hk = v.center.asLong() + "h" + v.houses;
-            Blueprints.Plan plan = plans.computeIfAbsent(hk, k -> Blueprints.house(ho));
-            v.houseIdx = run(level, plan, v.houseIdx, budget);
-            target = v.houseIdx < plan.pos().length ? plan.pos()[v.houseIdx] : null;
-            if (v.houseIdx >= plan.pos().length) {
-                plans.remove(hk);
-                v.houses++;
-                v.houseIdx = 0;
-                v.houseY = NONE;
-                say(level, v.center, "Построен дом №" + v.houses + ".");
-            }
+            // больше каменщиков — дома появляются чаще
+            if (sec % Math.max(2, 10 - masons) == 0) placeHouse(level, v);
         } else if (!v.fenceDone) {
-            target = fenceStep(level, v, budget);
+            fenceStep(level, v, 100000);
             if (v.fenceIdx >= 8 * Blueprints.R) {
                 v.fenceDone = true;
                 say(level, v.center, "Забор вокруг деревни готов!");
@@ -247,12 +244,11 @@ public class VillageEvents {
             if (v.officeY == NONE) {
                 if (!level.hasChunkAt(o0.offset(10, 0, 10))) return;
                 v.officeY = level.getHeight(Heightmap.Types.MOTION_BLOCKING_NO_LEAVES, o0.getX() + 10, o0.getZ() + 10);
-                say(level, v.center, "Нас уже 15! Жители начали строить большой офис.");
+                say(level, v.center, "Нас уже 15! Появился большой офис с кроватями.");
             }
             BlockPos o = new BlockPos(o0.getX(), v.officeY, o0.getZ());
             Blueprints.Plan plan = plans.computeIfAbsent(v.center.asLong() + "o", k -> Blueprints.office(o));
-            v.officeIdx = run(level, plan, v.officeIdx, budget);
-            target = v.officeIdx < plan.pos().length ? plan.pos()[v.officeIdx] : null;
+            v.officeIdx = run(level, plan, v.officeIdx, 6000);
             if (v.officeIdx >= plan.pos().length) {
                 v.officeDone = true;
                 plans.remove(v.center.asLong() + "o");
@@ -263,28 +259,84 @@ public class VillageEvents {
                 BlockPos probe = Blueprints.bunkerOrigin(v.center, 0);
                 if (!level.hasChunkAt(probe)) return;
                 v.bunkerY = level.getHeight(Heightmap.Types.MOTION_BLOCKING_NO_LEAVES, probe.getX(), probe.getZ());
-                say(level, v.center, "Нас 30! Жители начали строить бетонный бункер под землёй.");
+                v.bunkerD = Blueprints.depthFor(v.bunkerY, level.getMinBuildHeight());
+                say(level, v.center, "Нас 30! Появился бетонный бункер с кроватями и железными дверями.");
             }
             BlockPos o = Blueprints.bunkerOrigin(v.center, v.bunkerY);
-            Blueprints.Plan plan = plans.computeIfAbsent(v.center.asLong() + "b", k -> Blueprints.bunker(o));
-            v.bunkerIdx = run(level, plan, v.bunkerIdx, budget);
-            target = v.bunkerIdx < plan.pos().length ? plan.pos()[v.bunkerIdx] : null;
+            int d = v.bunkerD;
+            Blueprints.Plan plan = plans.computeIfAbsent(v.center.asLong() + "b", k -> Blueprints.bunker(o, d));
+            v.bunkerIdx = run(level, plan, v.bunkerIdx, 6000);
             if (v.bunkerIdx >= plan.pos().length) {
                 v.bunkerDone = true;
                 plans.remove(v.center.asLong() + "b");
-                if (level.getBlockEntity(Blueprints.bunkerChest(o)) instanceof ChestBlockEntity ch)
-                    for (int i = 0; i < 6; i++) ch.setItem(i, new ItemStack(Items.BREAD, 64));
-                say(level, v.center, "Бункер готов! Железные двери, серый бетон, запас еды.");
+                if (level.getBlockEntity(Blueprints.bunkerChest(o, d)) instanceof ChestBlockEntity ch) {
+                    ch.setItem(0, new ItemStack(Items.POTATO, 64));
+                    ch.setItem(1, new ItemStack(Items.POTATO, 64));
+                }
+                say(level, v.center, "Бункер готов! Серый бетон, 32 кровати, 2 стака картошки в запасе.");
             }
         }
-        if (target != null) {
-            for (Villager m : masons) if (m.distanceToSqr(target.getX(), target.getY(), target.getZ()) > 36) walk(m, target.above(), 0.6F);
+    }
+
+    /** Ставит настоящий деревенский домик из ванильных шаблонов (по биому). */
+    private void placeHouse(ServerLevel level, Village v) {
+        int[] sl = Blueprints.HOUSE_SLOTS[v.houses];
+        BlockPos h0 = v.center.offset(sl[0], 0, sl[1]);
+        if (!level.hasChunkAt(h0.offset(3, 0, 3)) || !level.hasChunkAt(h0.offset(9, 0, 9))) return;
+        int y = level.getHeight(Heightmap.Types.MOTION_BLOCKING_NO_LEAVES, h0.getX() + 3, h0.getZ() + 3) - 1;
+        BlockPos base = new BlockPos(h0.getX(), y, h0.getZ());
+
+        String biome = level.getBiome(base).unwrapKey().map(k -> k.location().getPath()).orElse("plains");
+        String style = biome.contains("desert") || biome.contains("badlands") ? "desert"
+                : biome.contains("savanna") ? "savanna"
+                : biome.contains("snow") || biome.contains("ice") || biome.contains("frozen") ? "snowy"
+                : biome.contains("taiga") ? "taiga" : "plains";
+        int k = 1 + level.random.nextInt(style.equals("taiga") ? 5 : 8);
+        ResourceLocation id = ResourceLocation.withDefaultNamespace("village/" + style + "/houses/" + style + "_small_house_" + k);
+
+        Optional<StructureTemplate> opt = level.getStructureManager().get(id);
+        if (opt.isPresent()) {
+            StructureTemplate t = opt.get();
+            Vec3i size = t.getSize();
+            for (int x = 0; x < size.getX(); x++) for (int z = 0; z < size.getZ(); z++) {
+                for (int dy = -4; dy < 0; dy++) {
+                    BlockPos q = base.offset(x, dy, z);
+                    if (!level.getBlockState(q).isFaceSturdy(level, q, Direction.UP)) level.setBlock(q, Blocks.COBBLESTONE.defaultBlockState(), 2);
+                }
+                for (int dy = 0; dy < size.getY() + 2; dy++) level.setBlock(base.offset(x, dy, z), Blocks.AIR.defaultBlockState(), 2);
+            }
+            t.placeInWorld(level, base, base, new StructurePlaceSettings(), level.random, 2);
+        } else {
+            BlockPos ho = new BlockPos(h0.getX(), y + 1, h0.getZ());
+            Blueprints.Plan plan = Blueprints.house(ho);
+            run(level, plan, 0, 100000);
+        }
+        v.houses++;
+        say(level, v.center, "Появился дом №" + v.houses + ".");
+    }
+
+    /** Жители свободно берут профессии, даже если такая уже есть (рабочий блок не нужен). */
+    private void autoJobs(Village v, List<Villager> adults, long sec) {
+        if (sec % 30 != 0 || v.siege) return;
+        int pop = adults.size();
+        List<Villager> jobless = adults.stream().filter(x -> prof(x).equals("none") && !isSoldier(x)).toList();
+        if (jobless.size() <= Math.max(1, pop / 4)) return; // часть жителей остаётся без профессии
+        Object[][] need = {{VillagerProfession.MASON, Math.max(4, pop / 6)}, {VillagerProfession.FARMER, Math.max(2, pop / 5)},
+                {VillagerProfession.BUTCHER, Math.max(1, pop / 10)}, {VillagerProfession.TOOLSMITH, Math.max(1, pop / 10)},
+                {VillagerProfession.WEAPONSMITH, Math.max(1, pop / 8)}, {VillagerProfession.FLETCHER, Math.max(1, pop / 8)},
+                {VillagerProfession.ARMORER, Math.max(1, pop / 10)}, {VillagerProfession.FISHERMAN, Math.max(1, pop / 12)},
+                {VillagerProfession.SHEPHERD, 1}, {VillagerProfession.CLERIC, Math.max(1, pop / 12)},
+                {VillagerProfession.LIBRARIAN, 1}, {VillagerProfession.CARTOGRAPHER, 1}, {VillagerProfession.LEATHERWORKER, 1}};
+        for (Object[] q : need) {
+            VillagerProfession pr = (VillagerProfession) q[0];
+            long have = adults.stream().filter(x -> x.getVillagerData().getProfession() == pr).count();
+            if (have < (int) q[1]) { setProf(jobless.get(0), pr); return; }
         }
     }
 
     private int run(ServerLevel level, Blueprints.Plan plan, int idx, int budget) {
         int scans = 0;
-        while (budget > 0 && idx < plan.pos().length && scans++ < 700) {
+        while (budget > 0 && idx < plan.pos().length && scans++ < 30000) {
             BlockPos p = plan.pos()[idx];
             if (!level.hasChunkAt(p)) break;
             BlockState tgt = plan.st()[idx];
@@ -297,7 +349,7 @@ public class VillageEvents {
     private BlockPos fenceStep(ServerLevel level, Village v, int budget) {
         int R = Blueprints.R, total = 8 * R, scans = 0;
         BlockPos last = null;
-        while (budget > 0 && v.fenceIdx < total && scans++ < 300) {
+        while (budget > 0 && v.fenceIdx < total && scans++ < 3000) {
             int i = v.fenceIdx;
             BlockPos g = Blueprints.ring(v.center, R, i);
             if (!level.hasChunkAt(g)) break;
@@ -325,10 +377,17 @@ public class VillageEvents {
         for (Villager a : adults) {
             if (isSoldier(a)) continue;
             switch (prof(a)) {
-                case "farmer" -> { if (sec % 10 == 0) farm(level, v, animals); }
-                case "shepherd" -> { if (sec % 15 == 0) breed(animals, Sheep.class); }
+                case "farmer" -> { if (sec % 30 == 0) farm(level, v, animals); }
+                case "shepherd" -> {
+                    if (sec % 15 == 0) breed(animals, Sheep.class);
+                    if (sec % 45 == 0) deposit(level, v, new ItemStack(Items.WHITE_WOOL, 3));
+                }
+                case "librarian" -> { if (sec % 60 == 0) deposit(level, v, level.random.nextInt(4) == 0 ? new ItemStack(Items.BOOK) : new ItemStack(Items.PAPER, 4)); }
+                case "cartographer" -> { if (sec % 60 == 0) deposit(level, v, new ItemStack(Items.PAPER, 3)); }
+                case "leatherworker" -> { if (sec % 60 == 0) deposit(level, v, new ItemStack(Items.LEATHER, 2)); }
+                case "mason" -> { if (sec % 60 == 0) deposit(level, v, new ItemStack(Items.STONE_BRICKS, 8)); }
                 case "butcher" -> butcher(level, v, a, animals, t);
-                case "fisherman" -> { if (sec % 20 == 0) deposit(level, v, new ItemStack(Items.COOKED_COD, 2)); }
+                case "fisherman" -> { if (sec % 40 == 0) { deposit(level, v, new ItemStack(Items.COOKED_COD, 2)); if (level.random.nextInt(3) == 0) deposit(level, v, new ItemStack(Items.STRING, 2)); } }
                 case "cleric" -> { if (sec % 5 == 0) heal(level, a); }
                 case "toolsmith" -> { miner(level, v, a, sec); }
                 default -> {}
@@ -400,7 +459,7 @@ public class VillageEvents {
 
     private void assignNeeded(Villager baby, List<Villager> vs, RandomSource r) {
         if (r.nextInt(4) == 0) return; // часть жителей остаётся без профессии
-        Object[][] quota = {{VillagerProfession.MASON, 2}, {VillagerProfession.FARMER, 2}, {VillagerProfession.BUTCHER, 1},
+        Object[][] quota = {{VillagerProfession.MASON, 4}, {VillagerProfession.FARMER, 2}, {VillagerProfession.BUTCHER, 1},
                 {VillagerProfession.TOOLSMITH, 1}, {VillagerProfession.WEAPONSMITH, 1}, {VillagerProfession.FLETCHER, 1},
                 {VillagerProfession.ARMORER, 1}, {VillagerProfession.FISHERMAN, 1}, {VillagerProfession.CLERIC, 1}, {VillagerProfession.SHEPHERD, 1}};
         for (Object[] q : quota) {
@@ -430,6 +489,76 @@ public class VillageEvents {
         if (v.chest != null) walk(m, v.chest.above(), 0.6F);
         m.swing(InteractionHand.MAIN_HAND);
         deposit(level, v, s);
+    }
+
+
+    // =================== голод ===================
+    private static boolean goodFood(ItemStack s) {
+        return !s.isEmpty() && s.has(DataComponents.FOOD) && !s.is(Items.ROTTEN_FLESH) && !s.is(Items.POISONOUS_POTATO)
+                && !s.is(Items.PUFFERFISH) && !s.is(Items.SPIDER_EYE) && !s.is(Items.GOLDEN_APPLE) && !s.is(Items.ENCHANTED_GOLDEN_APPLE);
+    }
+
+    private boolean eatFrom(ServerLevel level, Villager vl, List<Container> cs) {
+        for (Container c : cs) {
+            for (int i = 0; i < c.getContainerSize(); i++) {
+                ItemStack st = c.getItem(i);
+                if (!goodFood(st)) continue;
+                st.shrink(1);
+                c.setChanged();
+                vl.heal(1F);
+                level.playSound(null, vl.blockPosition(), SoundEvents.GENERIC_EAT, SoundSource.NEUTRAL, 0.8F, 1F);
+                return true;
+            }
+        }
+        return false;
+    }
+
+    /** Взрослые едят 3 раза в день, дети — 2. Без еды копится голод, потом жители медленно умирают. */
+    private void hunger(ServerLevel level, Village v, Villager vl, List<Container> store, long t) {
+        CompoundTag d = vl.getPersistentData();
+        long day = level.getDayTime() / 24000L, dt = level.getDayTime() % 24000L;
+        int[] win = vl.isBaby() ? new int[]{2000, 10000} : new int[]{1000, 7000, 12000};
+        if (!d.contains("sv_day")) { d.putLong("sv_day", day); d.putInt("sv_mask", 0); }
+        if (d.getLong("sv_day") != day) {
+            int missed = Math.max(0, win.length - Integer.bitCount(d.getInt("sv_mask")));
+            if (missed > 0) d.putInt("sv_hunger", Math.min(12, d.getInt("sv_hunger") + missed));
+            d.putLong("sv_day", day);
+            d.putInt("sv_mask", 0);
+        }
+        int hunger = d.getInt("sv_hunger"), mask = d.getInt("sv_mask");
+
+        // постепенная смерть от голода
+        if (hunger >= 3 && t - d.getLong("sv_hdmg") >= 400) {
+            d.putLong("sv_hdmg", t);
+            vl.hurt(level.damageSources().starve(), 1F);
+        }
+
+        int slot = -1;
+        for (int i = 0; i < win.length; i++) if (dt >= win[i] && (mask & (1 << i)) == 0) { slot = i; break; }
+        boolean extra = slot < 0 && hunger > 0 && t - d.getLong("sv_xt") >= 2400; // дополнительный приём пищи, чтобы оправиться
+        if ((slot < 0 && !extra) || vl.isSleeping()) return;
+
+        List<Container> src;
+        BlockPos target;
+        BlockPos o = v.bunkerDone && v.bunkerY != NONE ? Blueprints.bunkerOrigin(v.center, v.bunkerY) : null;
+        if (o != null && Blueprints.inBunker(o, v.bunkerD, vl.blockPosition())) {
+            src = new ArrayList<>();
+            BlockPos cp = Blueprints.bunkerChest(o, v.bunkerD);
+            if (level.getBlockEntity(cp) instanceof ChestBlockEntity ch) src.add(ch);
+            target = cp;
+        } else {
+            if (v.evac || v.siege || v.chest == null) return;
+            src = store;
+            target = v.chest;
+        }
+        if (vl.distanceToSqr(target.getX() + 0.5, target.getY(), target.getZ() + 0.5) > 36) {
+            walk(vl, target.above(), 0.6F);
+            return;
+        }
+        if (eatFrom(level, vl, src)) {
+            if (slot >= 0) d.putInt("sv_mask", mask | (1 << slot)); else d.putLong("sv_xt", t);
+            d.putInt("sv_hunger", Math.max(0, hunger - 1));
+        }
     }
 
     // =================== армия ===================
@@ -519,19 +648,20 @@ public class VillageEvents {
     // =================== бункер ===================
     private void bunkerLogic(ServerLevel level, Village v, List<Villager> vs, List<LivingEntity> enemies) {
         BlockPos o = Blueprints.bunkerOrigin(v.center, v.bunkerY);
-        BlockPos outer = Blueprints.outerDoor(o), inner = Blueprints.innerDoor(o);
-        BlockPos front = Blueprints.front(o), inside = Blueprints.inside(o);
+        int d = v.bunkerD;
+        BlockPos outer = Blueprints.outerDoor(o, d), inner = Blueprints.innerDoor(o, d);
+        BlockPos front = Blueprints.front(o), inside = Blueprints.inside(o, d);
 
         boolean openOuter = false, openInner = false;
         for (Villager x : vs) {
             BlockPos p = x.blockPosition();
-            boolean ins = Blueprints.inBunker(o, p);
+            boolean ins = Blueprints.inBunker(o, d, p);
             if (v.evac) {
                 if (!healthy(x)) continue;
                 if (!ins) {
                     boolean closeToDoor = p.distSqr(front) < 100;
                     walk(x, closeToDoor ? inside : front, 0.95F);
-                } else if (p.getX() < o.getX() + 16) walk(x, inside, 0.9F);
+                } else if (p.getX() < o.getX() + Blueprints.len(d) + 1) walk(x, inside, 0.9F);
                 if (p.distSqr(outer) < 144 && noEnemy(enemies, outer, 49)) openOuter = true;
                 if (p.distSqr(inner) < 144 && noEnemy(enemies, inner, 49)) openInner = true;
             } else if (ins) {
@@ -539,8 +669,10 @@ public class VillageEvents {
                 openOuter = true; openInner = true;
             }
         }
-        setDoor(level, outer, openOuter);
-        setDoor(level, inner, openInner);
+        for (int dz = -2; dz <= 2; dz++) {
+            setDoor(level, outer.offset(0, 0, dz), openOuter);
+            setDoor(level, inner.offset(0, 0, dz), openInner);
+        }
     }
 
     private boolean noEnemy(List<LivingEntity> en, BlockPos p, int distSq) {
@@ -573,8 +705,10 @@ public class VillageEvents {
             for (Village v : VillageData.get(level).villages) {
                 if (v.bunkerY == NONE) continue; // двери бункера управляются отдельно
                 BlockPos o = Blueprints.bunkerOrigin(v.center, v.bunkerY);
-                locked.add(Blueprints.outerDoor(o).asLong());
-                locked.add(Blueprints.innerDoor(o).asLong());
+                for (int dz = -2; dz <= 2; dz++) {
+                    locked.add(Blueprints.outerDoor(o, v.bunkerD).offset(0, 0, dz).asLong());
+                    locked.add(Blueprints.innerDoor(o, v.bunkerD).offset(0, 0, dz).asLong());
+                }
             }
         }
         Set<Long> wanted = new HashSet<>(), checked = new HashSet<>();
@@ -640,7 +774,8 @@ public class VillageEvents {
         for (Villager o : vs) { if (o == a) continue; double d = a.distanceToSqr(o); if (d < best) { best = d; b = o; } }
         if (b == null) return;
         String first;
-        if (v.evac) first = pick(level, "Все в бункер!", "Быстрее, к железным дверям!", "Не отставайте!");
+        if (a.getPersistentData().getInt("sv_hunger") >= 3) first = pick(level, "Я так голоден... в сундуке пусто.", "Мы голодаем! Нужна еда!", "Живот сводит, а еды нет...");
+        else if (v.evac) first = pick(level, "Все в бункер!", "Быстрее, к железным дверям!", "Не отставайте!");
         else if (v.siege) first = pick(level, "Монстры у ворот!", "Армия, держим оборону!", "Не дайте им пройти!");
         else if (!v.fenceDone && level.random.nextInt(3) == 0) first = "Каменщики ещё достраивают забор по периметру.";
         else if (pop >= 15 && !v.officeDone && level.random.nextInt(3) == 0) first = "Офис растёт на глазах, скоро заселимся!";
@@ -778,12 +913,12 @@ public class VillageEvents {
     private boolean takeFood(ServerLevel level, Village v, int n) {
         List<Container> cs = chests(level, v);
         int total = 0;
-        for (Container c : cs) for (int i = 0; i < c.getContainerSize(); i++) if (c.getItem(i).has(DataComponents.FOOD)) total += c.getItem(i).getCount();
+        for (Container c : cs) for (int i = 0; i < c.getContainerSize(); i++) if (goodFood(c.getItem(i))) total += c.getItem(i).getCount();
         if (total < n) return false;
         for (Container c : cs) {
             for (int i = 0; i < c.getContainerSize() && n > 0; i++) {
                 ItemStack st = c.getItem(i);
-                if (!st.has(DataComponents.FOOD)) continue;
+                if (!goodFood(st)) continue;
                 int take = Math.min(n, st.getCount());
                 st.shrink(take);
                 n -= take;
