@@ -754,7 +754,6 @@ public class VillageEvents {
                 level.setBlock(p, Blocks.CHEST.defaultBlockState(), 3);
             }
             if (level.getBlockEntity(p) instanceof ChestBlockEntity ch) {
-                if (ch.getCustomName() == null) ch.setCustomName(Component.literal("Общий сундук"));
                 r.add(ch);
             }
         }
