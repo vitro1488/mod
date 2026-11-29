@@ -5,6 +5,8 @@ import net.minecraft.ChatFormatting;
 import net.minecraft.core.BlockPos;
 import net.minecraft.core.Vec3i;
 import net.minecraft.resources.ResourceLocation;
+import net.minecraft.world.level.levelgen.structure.BoundingBox;
+import net.minecraft.world.level.levelgen.structure.templatesystem.BlockIgnoreProcessor;
 import net.minecraft.world.level.levelgen.structure.templatesystem.StructurePlaceSettings;
 import net.minecraft.world.level.levelgen.structure.templatesystem.StructureTemplate;
 import com.mojang.logging.LogUtils;
@@ -126,11 +128,12 @@ public class VillageEvents {
         }
         int have = level.getEntitiesOfClass(Villager.class, box(v, 40), Entity::isAlive).size();
         VillagerProfession[] starters = {VillagerProfession.MASON, VillagerProfession.FARMER, VillagerProfession.BUTCHER,
-                VillagerProfession.TOOLSMITH, VillagerProfession.WEAPONSMITH, VillagerProfession.FLETCHER, VillagerProfession.ARMORER};
+                VillagerProfession.TOOLSMITH, VillagerProfession.WEAPONSMITH, VillagerProfession.FLETCHER, VillagerProfession.ARMORER,
+                VillagerProfession.FISHERMAN, VillagerProfession.CLERIC, VillagerProfession.SHEPHERD};
         for (int i = have; i < 10; i++) {
             int x = p.getX() + level.random.nextInt(-5, 6), z = p.getZ() + level.random.nextInt(-5, 6);
             Villager nv = spawnVillager(level, surface(level, x, z), false);
-            if (nv != null && i - have < starters.length) setProf(nv, starters[i - have]); // остальные — без профессии
+            if (nv != null && i - have < starters.length) setProf(nv, starters[i - have]);
         }
         say(level, p, "Основана новая деревня! Жителей: 10. Скоро они начнут строить забор.");
     }
@@ -227,12 +230,12 @@ public class VillageEvents {
     private void buildStep(ServerLevel level, Village v, List<Villager> adults, int pop, long t) {
         if (v.siege) return;
         long sec = t / 20;
-        int masons = (int) adults.stream().filter(x -> prof(x).equals("mason")).count();
+        List<Villager> masonList = adults.stream().filter(x -> prof(x).equals("mason")).toList();
+        int masons = masonList.size();
         int wantHouses = Math.min(Blueprints.HOUSE_SLOTS.length, (pop + 1) / 2);
 
         if (v.houses < wantHouses) {
-            // больше каменщиков — дома появляются чаще
-            if (sec % Math.max(2, 10 - masons) == 0) placeHouse(level, v);
+            houseStep(level, v, masonList, masons, sec);
         } else if (!v.fenceDone) {
             fenceStep(level, v, 100000);
             if (v.fenceIdx >= 8 * Blueprints.R) {
@@ -278,59 +281,92 @@ public class VillageEvents {
         }
     }
 
-    /** Ставит настоящий деревенский домик из ванильных шаблонов (по биому). */
-    private void placeHouse(ServerLevel level, Village v) {
+    /** Строит настоящий деревенский домик слой за слоем (чем больше каменщиков, тем быстрее). */
+    private void houseStep(ServerLevel level, Village v, List<Villager> masonList, int masons, long sec) {
+        if (sec % Math.max(1, 5 - masons) != 0) return;
         int[] sl = Blueprints.HOUSE_SLOTS[v.houses];
         BlockPos h0 = v.center.offset(sl[0], 0, sl[1]);
         if (!level.hasChunkAt(h0.offset(3, 0, 3)) || !level.hasChunkAt(h0.offset(9, 0, 9))) return;
-        int y = level.getHeight(Heightmap.Types.MOTION_BLOCKING_NO_LEAVES, h0.getX() + 3, h0.getZ() + 3) - 1;
-        BlockPos base = new BlockPos(h0.getX(), y, h0.getZ());
+        if (v.houseY == NONE) {
+            v.houseY = level.getHeight(Heightmap.Types.MOTION_BLOCKING_NO_LEAVES, h0.getX() + 3, h0.getZ() + 3) - 1;
+            v.houseIdx = 0;
+            if (v.houses == 0) say(level, v.center, "Жители начали строить дома — деревня растёт!");
+        }
+        BlockPos base = new BlockPos(h0.getX(), v.houseY, h0.getZ());
+        for (Villager m : masonList) if (m.distanceToSqr(base.getX(), base.getY(), base.getZ()) > 100) walk(m, base.above(), 0.6F);
 
-        String biome = level.getBiome(base).unwrapKey().map(k -> k.location().getPath()).orElse("plains");
+        String biome = level.getBiome(base).unwrapKey().map(kk -> kk.location().getPath()).orElse("plains");
         String style = biome.contains("desert") || biome.contains("badlands") ? "desert"
                 : biome.contains("savanna") ? "savanna"
                 : biome.contains("snow") || biome.contains("ice") || biome.contains("frozen") ? "snowy"
                 : biome.contains("taiga") ? "taiga" : "plains";
-        int k = 1 + level.random.nextInt(style.equals("taiga") ? 5 : 8);
+        int count = style.equals("taiga") ? 5 : 8;
+        int k = 1 + Math.floorMod((int) (v.center.asLong() ^ (v.houses * 31L)), count);
         ResourceLocation id = ResourceLocation.withDefaultNamespace("village/" + style + "/houses/" + style + "_small_house_" + k);
 
+        boolean done;
         Optional<StructureTemplate> opt = level.getStructureManager().get(id);
         if (opt.isPresent()) {
             StructureTemplate t = opt.get();
             Vec3i size = t.getSize();
-            for (int x = 0; x < size.getX(); x++) for (int z = 0; z < size.getZ(); z++) {
-                for (int dy = -4; dy < 0; dy++) {
-                    BlockPos q = base.offset(x, dy, z);
-                    if (!level.getBlockState(q).isFaceSturdy(level, q, Direction.UP)) level.setBlock(q, Blocks.COBBLESTONE.defaultBlockState(), 2);
+            if (v.houseIdx == 0) {
+                for (int x = 0; x < size.getX(); x++) for (int z = 0; z < size.getZ(); z++) {
+                    for (int dy = -4; dy < 0; dy++) {
+                        BlockPos q = base.offset(x, dy, z);
+                        if (!level.getBlockState(q).isFaceSturdy(level, q, Direction.UP)) level.setBlock(q, Blocks.COBBLESTONE.defaultBlockState(), 2);
+                    }
+                    for (int dy = 1; dy < size.getY() + 2; dy++) level.setBlock(base.offset(x, dy, z), Blocks.AIR.defaultBlockState(), 2);
                 }
-                for (int dy = 0; dy < size.getY() + 2; dy++) level.setBlock(base.offset(x, dy, z), Blocks.AIR.defaultBlockState(), 2);
             }
-            t.placeInWorld(level, base, base, new StructurePlaceSettings(), level.random, 2);
+            if (v.houseIdx < size.getY()) {
+                int ly = base.getY() + v.houseIdx;
+                BoundingBox box = new BoundingBox(base.getX(), ly, base.getZ(), base.getX() + size.getX() - 1, ly, base.getZ() + size.getZ() - 1);
+                StructurePlaceSettings settings = new StructurePlaceSettings().setBoundingBox(box).addProcessor(new BlockIgnoreProcessor(
+                        List.of(Blocks.AIR, Blocks.STRUCTURE_BLOCK, Blocks.JIGSAW, Blocks.STRUCTURE_VOID)));
+                t.placeInWorld(level, base, base, settings, level.random, 2);
+                v.houseIdx++;
+            }
+            done = v.houseIdx >= size.getY();
         } else {
-            BlockPos ho = new BlockPos(h0.getX(), y + 1, h0.getZ());
-            Blueprints.Plan plan = Blueprints.house(ho);
-            run(level, plan, 0, 100000);
+            BlockPos ho = new BlockPos(h0.getX(), v.houseY + 1, h0.getZ());
+            String key = v.center.asLong() + "h" + v.houses;
+            Blueprints.Plan plan = plans.computeIfAbsent(key, kk -> Blueprints.house(ho));
+            v.houseIdx = run(level, plan, v.houseIdx, 40);
+            done = v.houseIdx >= plan.pos().length;
+            if (done) plans.remove(key);
         }
-        v.houses++;
-        say(level, v.center, "Появился дом №" + v.houses + ".");
+        if (done) {
+            v.houses++;
+            v.houseIdx = 0;
+            v.houseY = NONE;
+            say(level, v.center, "Построен дом №" + v.houses + ".");
+        }
     }
 
-    /** Жители свободно берут профессии, даже если такая уже есть (рабочий блок не нужен). */
+    /** У каждого взрослого жителя есть работа. Профессии могут повторяться (рабочий блок не нужен). */
     private void autoJobs(Village v, List<Villager> adults, long sec) {
-        if (sec % 30 != 0 || v.siege) return;
+        if (sec % 5 != 0 || v.siege) return;
+        List<Villager> jobless = adults.stream().filter(x -> (prof(x).equals("none") || prof(x).equals("nitwit")) && !isSoldier(x)).toList();
+        if (jobless.isEmpty()) return;
         int pop = adults.size();
-        List<Villager> jobless = adults.stream().filter(x -> prof(x).equals("none") && !isSoldier(x)).toList();
-        if (jobless.size() <= Math.max(1, pop / 4)) return; // часть жителей остаётся без профессии
-        Object[][] need = {{VillagerProfession.MASON, Math.max(4, pop / 6)}, {VillagerProfession.FARMER, Math.max(2, pop / 5)},
-                {VillagerProfession.BUTCHER, Math.max(1, pop / 10)}, {VillagerProfession.TOOLSMITH, Math.max(1, pop / 10)},
-                {VillagerProfession.WEAPONSMITH, Math.max(1, pop / 8)}, {VillagerProfession.FLETCHER, Math.max(1, pop / 8)},
-                {VillagerProfession.ARMORER, Math.max(1, pop / 10)}, {VillagerProfession.FISHERMAN, Math.max(1, pop / 12)},
-                {VillagerProfession.SHEPHERD, 1}, {VillagerProfession.CLERIC, Math.max(1, pop / 12)},
-                {VillagerProfession.LIBRARIAN, 1}, {VillagerProfession.CARTOGRAPHER, 1}, {VillagerProfession.LEATHERWORKER, 1}};
-        for (Object[] q : need) {
-            VillagerProfession pr = (VillagerProfession) q[0];
-            long have = adults.stream().filter(x -> x.getVillagerData().getProfession() == pr).count();
-            if (have < (int) q[1]) { setProf(jobless.get(0), pr); return; }
+        VillagerProfession[] profs = {VillagerProfession.MASON, VillagerProfession.FARMER, VillagerProfession.BUTCHER, VillagerProfession.TOOLSMITH,
+                VillagerProfession.WEAPONSMITH, VillagerProfession.FLETCHER, VillagerProfession.ARMORER, VillagerProfession.FISHERMAN,
+                VillagerProfession.SHEPHERD, VillagerProfession.CLERIC, VillagerProfession.LIBRARIAN, VillagerProfession.CARTOGRAPHER,
+                VillagerProfession.LEATHERWORKER};
+        int[] target = {Math.max(4, pop / 6), Math.max(2, pop / 5), Math.max(1, pop / 10), Math.max(1, pop / 10),
+                Math.max(1, pop / 8), Math.max(1, pop / 8), Math.max(1, pop / 10), Math.max(1, pop / 12),
+                1, Math.max(1, pop / 12), 1, 1, 1};
+        int[] have = new int[profs.length];
+        for (Villager a : adults) for (int i = 0; i < profs.length; i++) if (a.getVillagerData().getProfession() == profs[i]) have[i]++;
+        for (Villager jl : jobless) {
+            int best = 0;
+            double bestR = 1e9;
+            for (int i = 0; i < profs.length; i++) {
+                double r = have[i] / (double) target[i];
+                if (r < bestR) { bestR = r; best = i; }
+            }
+            setProf(jl, profs[best]);
+            have[best]++;
         }
     }
 
@@ -390,6 +426,9 @@ public class VillageEvents {
                 case "fisherman" -> { if (sec % 40 == 0) { deposit(level, v, new ItemStack(Items.COOKED_COD, 2)); if (level.random.nextInt(3) == 0) deposit(level, v, new ItemStack(Items.STRING, 2)); } }
                 case "cleric" -> { if (sec % 5 == 0) heal(level, a); }
                 case "toolsmith" -> { miner(level, v, a, sec); }
+                case "fletcher" -> { if (sec % 60 == 0) deposit(level, v, new ItemStack(Items.ARROW, 8)); }
+                case "weaponsmith" -> { if (sec % 120 == 0) deposit(level, v, new ItemStack(Items.IRON_SWORD)); }
+                case "armorer" -> { if (sec % 120 == 0) deposit(level, v, new ItemStack(Items.IRON_HELMET)); }
                 default -> {}
             }
         }
@@ -458,7 +497,6 @@ public class VillageEvents {
     }
 
     private void assignNeeded(Villager baby, List<Villager> vs, RandomSource r) {
-        if (r.nextInt(4) == 0) return; // часть жителей остаётся без профессии
         Object[][] quota = {{VillagerProfession.MASON, 4}, {VillagerProfession.FARMER, 2}, {VillagerProfession.BUTCHER, 1},
                 {VillagerProfession.TOOLSMITH, 1}, {VillagerProfession.WEAPONSMITH, 1}, {VillagerProfession.FLETCHER, 1},
                 {VillagerProfession.ARMORER, 1}, {VillagerProfession.FISHERMAN, 1}, {VillagerProfession.CLERIC, 1}, {VillagerProfession.SHEPHERD, 1}};
@@ -669,9 +707,11 @@ public class VillageEvents {
                 openOuter = true; openInner = true;
             }
         }
-        for (int dz = -2; dz <= 2; dz++) {
-            setDoor(level, outer.offset(0, 0, dz), openOuter);
-            setDoor(level, inner.offset(0, 0, dz), openInner);
+        if (v.evac || openOuter) {
+            for (int dz = -2; dz <= 2; dz++) {
+                setDoor(level, outer.offset(0, 0, dz), openOuter);
+                setDoor(level, inner.offset(0, 0, dz), openInner);
+            }
         }
     }
 
@@ -705,10 +745,7 @@ public class VillageEvents {
             for (Village v : VillageData.get(level).villages) {
                 if (v.bunkerY == NONE) continue; // двери бункера управляются отдельно
                 BlockPos o = Blueprints.bunkerOrigin(v.center, v.bunkerY);
-                for (int dz = -2; dz <= 2; dz++) {
-                    locked.add(Blueprints.outerDoor(o, v.bunkerD).offset(0, 0, dz).asLong());
-                    locked.add(Blueprints.innerDoor(o, v.bunkerD).offset(0, 0, dz).asLong());
-                }
+                // двери бункера теперь открываются жителями так же, как все железные двери
             }
         }
         Set<Long> wanted = new HashSet<>(), checked = new HashSet<>();
