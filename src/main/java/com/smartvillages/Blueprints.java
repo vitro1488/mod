@@ -37,97 +37,128 @@ public final class Blueprints {
         };
     }
 
-    // ---------- офис ----------
-    public static BlockPos officeCorner(BlockPos c) { return new BlockPos(c.getX() + 4, 0, c.getZ() - 24); }
+    // ---------- участки и дома ----------
+    /** Левые верхние углы участков 11x11 относительно центра деревни (обходят бункер, сундук и вход в шахту). */
+    public static final int[][] SLOTS = {{-25, -25}, {-14, -25}, {-3, -25}, {8, -25}, {-25, -14}, {-14, -14}, {-3, -14}, {8, -14},
+            {-25, -3}, {-14, -3}, {8, -3}};
+    public static final int HOUSE_VARIANTS = 10;
 
-    public static Plan office(BlockPos o) {
+    private static Block[] wallB() { return new Block[]{Blocks.OAK_PLANKS, Blocks.SPRUCE_PLANKS, Blocks.BIRCH_PLANKS, Blocks.DARK_OAK_PLANKS, Blocks.ACACIA_PLANKS,
+            Blocks.JUNGLE_PLANKS, Blocks.MANGROVE_PLANKS, Blocks.CHERRY_PLANKS, Blocks.STONE_BRICKS, Blocks.SMOOTH_SANDSTONE}; }
+    private static Block[] logB() { return new Block[]{Blocks.OAK_LOG, Blocks.SPRUCE_LOG, Blocks.BIRCH_LOG, Blocks.DARK_OAK_LOG, Blocks.ACACIA_LOG,
+            Blocks.JUNGLE_LOG, Blocks.MANGROVE_LOG, Blocks.CHERRY_LOG, Blocks.STRIPPED_OAK_LOG, Blocks.CUT_SANDSTONE}; }
+    private static Block[] baseB() { return new Block[]{Blocks.COBBLESTONE, Blocks.STONE_BRICKS, Blocks.STONE_BRICKS, Blocks.COBBLED_DEEPSLATE, Blocks.SANDSTONE,
+            Blocks.MOSSY_COBBLESTONE, Blocks.MUD_BRICKS, Blocks.STONE_BRICKS, Blocks.DEEPSLATE_BRICKS, Blocks.SANDSTONE}; }
+    private static Block[] roofB() { return new Block[]{Blocks.DARK_OAK_STAIRS, Blocks.STONE_BRICK_STAIRS, Blocks.SPRUCE_STAIRS, Blocks.DEEPSLATE_TILE_STAIRS, Blocks.ACACIA_STAIRS,
+            Blocks.MOSSY_COBBLESTONE_STAIRS, Blocks.MUD_BRICK_STAIRS, Blocks.CHERRY_STAIRS, Blocks.DEEPSLATE_BRICK_STAIRS, Blocks.SANDSTONE_STAIRS}; }
+    private static Block[] ridgeB() { return new Block[]{Blocks.DARK_OAK_PLANKS, Blocks.STONE_BRICKS, Blocks.SPRUCE_PLANKS, Blocks.DEEPSLATE_TILES, Blocks.ACACIA_PLANKS,
+            Blocks.MOSSY_COBBLESTONE, Blocks.MUD_BRICKS, Blocks.CHERRY_PLANKS, Blocks.DEEPSLATE_BRICKS, Blocks.SANDSTONE}; }
+    private static Block[] doorB() { return new Block[]{Blocks.OAK_DOOR, Blocks.SPRUCE_DOOR, Blocks.BIRCH_DOOR, Blocks.DARK_OAK_DOOR, Blocks.ACACIA_DOOR,
+            Blocks.JUNGLE_DOOR, Blocks.MANGROVE_DOOR, Blocks.CHERRY_DOOR, Blocks.OAK_DOOR, Blocks.BIRCH_DOOR}; }
+    private static final int[] H_W = {7, 9, 9, 9, 7, 9, 7, 9, 9, 7};
+    private static final int[] H_D = {7, 7, 9, 7, 7, 7, 9, 7, 9, 7};
+
+    /** 10 разных домов: размеры, материалы, крыша двускатная, крыльцо с фонарём, окна, кровати и мебель. */
+    public static Plan house(BlockPos o, int variant) {
+        int vi = Math.floorMod(variant, HOUSE_VARIANTS);
+        BlockState wall = wallB()[vi].defaultBlockState(), log = logB()[vi].defaultBlockState(), base = baseB()[vi].defaultBlockState();
+        Block roofBlock = roofB()[vi];
+        BlockState ridge = ridgeB()[vi].defaultBlockState(), pane = Blocks.GLASS_PANE.defaultBlockState();
+        int w = H_W[vi], d = H_D[vi], h = 4, mid = (d - 1) / 2, dx = w / 2;
         Map<BlockPos, BlockState> m = new LinkedHashMap<>();
-        BlockState brick = Blocks.STONE_BRICKS.defaultBlockState();
-        BlockState plank = Blocks.SPRUCE_PLANKS.defaultBlockState();
-        BlockState pane = Blocks.GLASS_PANE.defaultBlockState();
-        BlockState roof = Blocks.DEEPSLATE_BRICKS.defaultBlockState();
 
-        for (int y = -4; y <= -1; y++) for (int x = 0; x <= 20; x++) for (int z = 0; z <= 20; z++) m.put(o.offset(x, y, z), brick);
-        for (int y = 0; y <= 14; y++) for (int x = 0; x <= 20; x++) for (int z = 0; z <= 20; z++) m.put(o.offset(x, y, z), AIR);
-        for (int y = 0; y <= 13; y++) for (int x = 0; x <= 20; x++) for (int z = 0; z <= 20; z++) {
-            if (x != 0 && x != 20 && z != 0 && z != 20) continue;
-            boolean edgeWin = (y % 5 == 2 || y % 5 == 3) && ((x + z) % 2 == 0) && !((x == 0 || x == 20) && (z == 0 || z == 20));
-            m.put(o.offset(x, y, z), edgeWin ? pane : brick);
+        for (int y = -3; y <= -1; y++) for (int x = 0; x < w; x++) for (int z = 0; z < d; z++) m.put(o.offset(x, y, z), y == -1 ? wall : base);
+        for (int y = 0; y <= h + mid + 2; y++) for (int x = -1; x <= w; x++) for (int z = -1; z <= d; z++) m.put(o.offset(x, y, z), AIR);
+        for (int y = 0; y < h; y++) for (int x = 0; x < w; x++) for (int z = 0; z < d; z++) {
+            if (x != 0 && x != w - 1 && z != 0 && z != d - 1) continue;
+            boolean corner = (x == 0 || x == w - 1) && (z == 0 || z == d - 1);
+            m.put(o.offset(x, y, z), corner ? log : (y == 0 ? base : wall));
         }
-        for (int y : new int[]{4, 9}) for (int x = 1; x <= 19; x++) for (int z = 1; z <= 19; z++) m.put(o.offset(x, y, z), plank);
-        for (int x = 1; x <= 4; x++) m.put(o.offset(x, 4, 1), AIR);
-        for (int x = 16; x <= 19; x++) m.put(o.offset(x, 9, 19), AIR);
+        int[][] win = {{1, 0}, {w - 2, 0}, {2, d - 1}, {w - 3, d - 1}, {0, d / 2}, {w - 1, d / 2}};
+        for (int[] q : win) { m.put(o.offset(q[0], 1, q[1]), pane); m.put(o.offset(q[0], 2, q[1]), pane); }
+        for (int x = 1; x < w - 1; x++) for (int z = 1; z < d - 1; z++) m.put(o.offset(x, h - 1, z), wall);
 
-        BlockState stE = Blocks.STONE_BRICK_STAIRS.defaultBlockState().setValue(StairBlock.FACING, Direction.EAST);
-        BlockState stW = Blocks.STONE_BRICK_STAIRS.defaultBlockState().setValue(StairBlock.FACING, Direction.WEST);
-        for (int i = 0; i <= 4; i++) {
-            for (int k = 0; k < i; k++) m.put(o.offset(1 + i, k, 1), brick);
-            m.put(o.offset(1 + i, i, 1), stE);
-            for (int k = 5; k < 5 + i; k++) m.put(o.offset(19 - i, k, 19), brick);
-            m.put(o.offset(19 - i, 5 + i, 19), stW);
+        // двускатная крыша
+        for (int k = 0; k <= mid; k++) {
+            int y = h + k, zn = -1 + k, zs = d - k;
+            BlockState sN = roofBlock.defaultBlockState().setValue(StairBlock.FACING, Direction.SOUTH);
+            BlockState sS = roofBlock.defaultBlockState().setValue(StairBlock.FACING, Direction.NORTH);
+            for (int x = -1; x <= w; x++) { m.put(o.offset(x, y, zn), sN); m.put(o.offset(x, y, zs), sS); }
+            for (int z = k; z <= d - 1 - k; z++) { m.put(o.offset(0, y, z), wall); m.put(o.offset(w - 1, y, z), wall); }
         }
-        for (int x = 0; x <= 20; x++) for (int z = 0; z <= 20; z++) m.put(o.offset(x, 14, z), roof);
+        for (int x = -1; x <= w; x++) m.put(o.offset(x, h + mid + 1, mid), ridge);
 
-        BlockState bedS = Blocks.RED_BED.defaultBlockState().setValue(BedBlock.FACING, Direction.SOUTH);
-        for (int fl = 0; fl < 3; fl++) {
-            int fy = fl * 5;
-            for (int x = 3; x <= 17; x += 2) for (int zr : new int[]{12, 16}) {
-                m.put(o.offset(x, fy, zr), bedS.setValue(BedBlock.PART, BedPart.FOOT));
-                m.put(o.offset(x, fy, zr + 1), bedS.setValue(BedBlock.PART, BedPart.HEAD));
-            }
-            m.put(o.offset(12, fy, 3), Blocks.CRAFTING_TABLE.defaultBlockState());
-            m.put(o.offset(13, fy, 3), Blocks.FURNACE.defaultBlockState());
-            m.put(o.offset(14, fy, 3), Blocks.BARREL.defaultBlockState());
-            m.put(o.offset(15, fy, 3), Blocks.LECTERN.defaultBlockState());
-            m.put(o.offset(16, fy, 3), Blocks.CHEST.defaultBlockState());
-            m.put(o.offset(17, fy, 3), Blocks.BOOKSHELF.defaultBlockState());
+        // дверь, крыльцо, фонарь, цветы
+        BlockState dl = doorB()[vi].defaultBlockState().setValue(DoorBlock.FACING, Direction.SOUTH).setValue(DoorBlock.HALF, DoubleBlockHalf.LOWER);
+        m.put(o.offset(dx, 0, 0), dl);
+        m.put(o.offset(dx, 1, 0), dl.setValue(DoorBlock.HALF, DoubleBlockHalf.UPPER));
+        for (int y = 0; y <= 2; y++) { m.put(o.offset(dx - 1, y, -1), log); m.put(o.offset(dx + 1, y, -1), log); }
+        BlockState awning = roofBlock.defaultBlockState().setValue(StairBlock.FACING, Direction.SOUTH);
+        for (int x = dx - 1; x <= dx + 1; x++) m.put(o.offset(x, 3, -1), awning);
+        m.put(o.offset(dx, 2, -1), Blocks.LANTERN.defaultBlockState().setValue(LanternBlock.HANGING, true));
+        m.put(o.offset(0, 0, -1), Blocks.POPPY.defaultBlockState());
+        m.put(o.offset(w - 1, 0, -1), Blocks.DANDELION.defaultBlockState());
+
+        // интерьер: 2 кровати, верстак, печь, бочка, сундук, книжная полка, ковёр, фонарь
+        BlockState bed = Blocks.RED_BED.defaultBlockState().setValue(BedBlock.FACING, Direction.SOUTH);
+        for (int x : new int[]{1, w - 2}) {
+            m.put(o.offset(x, 0, d - 3), bed.setValue(BedBlock.PART, BedPart.FOOT));
+            m.put(o.offset(x, 0, d - 2), bed.setValue(BedBlock.PART, BedPart.HEAD));
         }
-        BlockState lamp = Blocks.LANTERN.defaultBlockState().setValue(LanternBlock.HANGING, true);
-        int[][] lp = {{5, 5}, {15, 5}, {5, 15}, {15, 15}, {10, 10}};
-        for (int y : new int[]{3, 8, 13}) for (int[] p : lp) m.put(o.offset(p[0], y, p[1]), lamp);
-
-        for (int x = 9; x <= 11; x++) for (int y = 0; y <= 2; y++) m.put(o.offset(x, y, 0), AIR);
+        m.put(o.offset(1, 0, 1), Blocks.CRAFTING_TABLE.defaultBlockState());
+        m.put(o.offset(1, 1, 1), Blocks.LANTERN.defaultBlockState());
+        m.put(o.offset(2, 0, 1), Blocks.FURNACE.defaultBlockState());
+        m.put(o.offset(w - 3, 0, 1), Blocks.BARREL.defaultBlockState());
+        m.put(o.offset(w - 2, 0, 1), Blocks.CHEST.defaultBlockState());
+        m.put(o.offset(w - 2, 0, d / 2), Blocks.BOOKSHELF.defaultBlockState());
+        m.put(o.offset(w - 2, 1, d / 2), Blocks.BOOKSHELF.defaultBlockState());
+        for (int z = 2; z <= d - 4; z++) m.put(o.offset(dx, 0, z), Blocks.RED_CARPET.defaultBlockState());
         return toPlan(m);
     }
 
-    // ---------- дома ----------
-    /** Левые верхние углы участков 7x7 относительно центра деревни (вне офиса, бункера и забора). */
-    public static final int[][] HOUSE_SLOTS = {{-25, -25}, {-16, -25}, {-7, -25}, {-25, -16}, {-16, -16}, {-7, -16},
-            {-25, -7}, {-16, -7}, {15, -1}, {15, 8}, {15, 17}};
-
-    public static Plan house(BlockPos o) {
+    /** Грядки 9x9: вода посередине, пшеница, морковь, картофель, забор с калиткой и факелами. */
+    public static Plan farm(BlockPos o) {
         Map<BlockPos, BlockState> m = new LinkedHashMap<>();
-        BlockState cob = Blocks.COBBLESTONE.defaultBlockState();
-        BlockState plank = Blocks.OAK_PLANKS.defaultBlockState();
-        BlockState log = Blocks.OAK_LOG.defaultBlockState();
-        BlockState pane = Blocks.GLASS_PANE.defaultBlockState();
-        for (int y = -3; y <= -1; y++) for (int x = 0; x <= 6; x++) for (int z = 0; z <= 6; z++) m.put(o.offset(x, y, z), y == -1 ? plank : cob);
-        for (int y = 0; y <= 6; y++) for (int x = 0; x <= 6; x++) for (int z = 0; z <= 6; z++) m.put(o.offset(x, y, z), AIR);
-        for (int y = 0; y <= 3; y++) for (int x = 0; x <= 6; x++) for (int z = 0; z <= 6; z++) {
-            if (x != 0 && x != 6 && z != 0 && z != 6) continue;
-            boolean corner = (x == 0 || x == 6) && (z == 0 || z == 6);
-            m.put(o.offset(x, y, z), corner ? log : (y == 0 ? cob : plank));
-        }
-        int[][] win = {{0, 2}, {0, 4}, {6, 2}, {6, 4}, {2, 6}, {4, 6}};
-        for (int[] w : win) m.put(o.offset(w[0], 2, w[1]), pane);
-        BlockState dl = Blocks.OAK_DOOR.defaultBlockState().setValue(DoorBlock.FACING, Direction.SOUTH).setValue(DoorBlock.HALF, DoubleBlockHalf.LOWER);
-        m.put(o.offset(3, 0, 0), dl);
-        m.put(o.offset(3, 1, 0), dl.setValue(DoorBlock.HALF, DoubleBlockHalf.UPPER));
-        for (int k = 0; k <= 2; k++) {
-            for (int x = k; x <= 6 - k; x++) for (int z = k; z <= 6 - k; z++) {
-                if (x != k && x != 6 - k && z != k && z != 6 - k) continue;
-                Direction d = x == k ? Direction.EAST : x == 6 - k ? Direction.WEST : z == k ? Direction.SOUTH : Direction.NORTH;
-                m.put(o.offset(x, 4 + k, z), Blocks.OAK_STAIRS.defaultBlockState().setValue(StairBlock.FACING, d));
+        for (int y = 0; y <= 2; y++) for (int x = 0; x <= 8; x++) for (int z = 0; z <= 8; z++) m.put(o.offset(x, y, z), AIR);
+        BlockState farmland = Blocks.FARMLAND.defaultBlockState().setValue(FarmBlock.MOISTURE, 7);
+        for (int x = 0; x <= 8; x++) for (int z = 0; z <= 8; z++) {
+            boolean edge = x == 0 || x == 8 || z == 0 || z == 8;
+            if (edge) {
+                m.put(o.offset(x, -1, z), Blocks.DIRT.defaultBlockState());
+                boolean gate = x == 4 && z == 0;
+                m.put(o.offset(x, 0, z), gate ? Blocks.OAK_FENCE_GATE.defaultBlockState().setValue(FenceGateBlock.FACING, Direction.NORTH)
+                        : Blocks.OAK_FENCE.defaultBlockState());
+            } else if (x == 4) {
+                m.put(o.offset(x, -1, z), Blocks.WATER.defaultBlockState());
+            } else {
+                m.put(o.offset(x, -1, z), farmland);
+                m.put(o.offset(x, 0, z), x < 4 ? Blocks.WHEAT.defaultBlockState() : (z % 2 == 1 ? Blocks.CARROTS.defaultBlockState() : Blocks.POTATOES.defaultBlockState()));
             }
         }
-        m.put(o.offset(3, 7, 3), plank);
-        for (int x : new int[]{1, 5}) {
-            BlockState bed = Blocks.RED_BED.defaultBlockState().setValue(BedBlock.FACING, Direction.SOUTH);
-            m.put(o.offset(x, 0, 4), bed.setValue(BedBlock.PART, BedPart.FOOT));
-            m.put(o.offset(x, 0, 5), bed.setValue(BedBlock.PART, BedPart.HEAD));
+        for (int[] c : new int[][]{{0, 0}, {8, 0}, {0, 8}, {8, 8}}) m.put(o.offset(c[0], 1, c[1]), Blocks.TORCH.defaultBlockState());
+        return toPlan(m);
+    }
+
+    /** Каменные ворота: столбы и арка из каменного кирпича, створки — железные двери (открывают только жители). */
+    public static Plan gate(boolean alongX) {
+        Map<BlockPos, BlockState> m = new LinkedHashMap<>();
+        BlockState sb = Blocks.STONE_BRICKS.defaultBlockState(), slab = Blocks.STONE_BRICK_SLAB.defaultBlockState();
+        Direction face = alongX ? Direction.NORTH : Direction.EAST;
+        BlockState dl = Blocks.IRON_DOOR.defaultBlockState().setValue(DoorBlock.FACING, face).setValue(DoorBlock.HALF, DoubleBlockHalf.LOWER);
+        BlockState du = dl.setValue(DoorBlock.HALF, DoubleBlockHalf.UPPER);
+        for (int u = -2; u <= 2; u++) {
+            for (int y = 0; y <= 4; y++) {
+                BlockPos p = alongX ? new BlockPos(u, y, 0) : new BlockPos(0, y, u);
+                if (Math.abs(u) == 2) m.put(p, y <= 3 ? sb : slab);
+                else if (y == 2) m.put(p, AIR);
+                else if (y == 3) m.put(p, sb);
+                else if (y == 4) m.put(p, slab);
+            }
         }
-        m.put(o.offset(3, 0, 5), Blocks.CRAFTING_TABLE.defaultBlockState());
-        m.put(o.offset(3, 1, 5), Blocks.LANTERN.defaultBlockState());
+        for (int u = -1; u <= 1; u++) {
+            m.put(alongX ? new BlockPos(u, 0, 0) : new BlockPos(0, 0, u), dl);
+            m.put(alongX ? new BlockPos(u, 1, 0) : new BlockPos(0, 1, u), du);
+        }
         return toPlan(m);
     }
 

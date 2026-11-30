@@ -29,7 +29,8 @@ public class VillageData extends SavedData {
         public boolean siege;
         public int armyStart, calm;
         public float threshold;
-        public long lastCull;
+        public long lastCull, lastBuild;
+        public int pop;
 
         CompoundTag save() {
             CompoundTag t = new CompoundTag();

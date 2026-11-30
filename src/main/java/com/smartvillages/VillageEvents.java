@@ -36,6 +36,7 @@ import net.minecraft.world.entity.npc.VillagerProfession;
 import net.minecraft.world.entity.player.Player;
 import net.minecraft.world.entity.projectile.AbstractArrow;
 import net.minecraft.world.entity.projectile.Arrow;
+import net.minecraft.world.item.Item;
 import net.minecraft.world.item.ItemStack;
 import net.minecraft.world.item.Items;
 import net.minecraft.world.level.Level;
@@ -79,6 +80,7 @@ public class VillageEvents {
             for (Village v : data.villages) { try { tickVillage(level, v, t); } catch (Throwable ex) { LOG.error("SmartVillages tickVillage", ex); } }
             data.setDirty();
         }
+        if (t % 10 == 2) for (Village v : data.villages) { try { buildTick(level, v, t); } catch (Throwable ex) { LOG.error("SmartVillages build", ex); } }
         if (t % 10 == 5) for (Village v : data.villages) { if (v.abandoned) continue; try { soldiers(level, v, t); } catch (Throwable ex) { LOG.error("SmartVillages soldiers", ex); } }
         Iterator<Chat> it = chats.iterator();
         while (it.hasNext()) {
@@ -208,7 +210,7 @@ public class VillageEvents {
 
         if (!v.siege) assignSoldiers(adults, soldiers, Math.max(2, adults.size() / 4));
         autoJobs(v, adults, sec);
-        buildStep(level, v, adults, pop, t);
+        v.pop = pop;
         jobs(level, v, adults, t);
         List<Container> store = chests(level, v);
         for (Villager x : vs) hunger(level, v, x, store, t);
@@ -226,121 +228,211 @@ public class VillageEvents {
         if (sec % 8 == 0 && vs.size() >= 2 && level.random.nextFloat() < 0.7F) chat(level, v, vs, pop, t);
     }
 
-    // =================== постройка (мгновенно и без участия жителей) ===================
-    private void buildStep(ServerLevel level, Village v, List<Villager> adults, int pop, long t) {
-        if (v.siege) return;
-        long sec = t / 20;
-        List<Villager> masonList = adults.stream().filter(x -> prof(x).equals("mason")).toList();
-        int masons = masonList.size();
-        int wantHouses = Math.min(Blueprints.HOUSE_SLOTS.length, (pop + 1) / 2);
+    // =================== постройка: блок за блоком руками каменщиков ===================
+    private boolean stepped;
+    private record Task(BlockPos pos, BlockState st, Runnable commit) {}
 
-        if (v.houses < wantHouses) {
-            houseStep(level, v, masonList, masons, sec);
-        } else if (!v.fenceDone) {
-            fenceStep(level, v, 100000);
-            if (v.fenceIdx >= 8 * Blueprints.R) {
-                v.fenceDone = true;
-                say(level, v.center, "Забор вокруг деревни готов!");
-            }
-        } else if (pop >= 15 && !v.officeDone) {
-            BlockPos o0 = Blueprints.officeCorner(v.center);
-            if (v.officeY == NONE) {
-                if (!level.hasChunkAt(o0.offset(10, 0, 10))) return;
-                v.officeY = level.getHeight(Heightmap.Types.MOTION_BLOCKING_NO_LEAVES, o0.getX() + 10, o0.getZ() + 10);
-                say(level, v.center, "Нас уже 15! Появился большой офис с кроватями.");
-            }
-            BlockPos o = new BlockPos(o0.getX(), v.officeY, o0.getZ());
-            Blueprints.Plan plan = plans.computeIfAbsent(v.center.asLong() + "o", k -> Blueprints.office(o));
-            v.officeIdx = run(level, plan, v.officeIdx, 6000);
-            if (v.officeIdx >= plan.pos().length) {
-                v.officeDone = true;
-                plans.remove(v.center.asLong() + "o");
-                say(level, v.center, "Офис построен!");
-            }
-        } else if (pop >= 30 && !v.bunkerDone) {
-            if (v.bunkerY == NONE) {
-                BlockPos probe = Blueprints.bunkerOrigin(v.center, 0);
-                if (!level.hasChunkAt(probe)) return;
-                v.bunkerY = level.getHeight(Heightmap.Types.MOTION_BLOCKING_NO_LEAVES, probe.getX(), probe.getZ());
-                v.bunkerD = Blueprints.depthFor(v.bunkerY, level.getMinBuildHeight());
-                say(level, v.center, "Нас 30! Появился бетонный бункер с кроватями и железными дверями.");
-            }
-            BlockPos o = Blueprints.bunkerOrigin(v.center, v.bunkerY);
-            int d = v.bunkerD;
-            Blueprints.Plan plan = plans.computeIfAbsent(v.center.asLong() + "b", k -> Blueprints.bunker(o, d));
-            v.bunkerIdx = run(level, plan, v.bunkerIdx, 6000);
-            if (v.bunkerIdx >= plan.pos().length) {
-                v.bunkerDone = true;
-                plans.remove(v.center.asLong() + "b");
-                if (level.getBlockEntity(Blueprints.bunkerChest(o, d)) instanceof ChestBlockEntity ch) {
-                    ch.setItem(0, new ItemStack(Items.POTATO, 64));
-                    ch.setItem(1, new ItemStack(Items.POTATO, 64));
+    /** Раз в полсекунды каждый каменщик ставит ОДИН блок (в руке виден этот блок) или ломает препятствие. */
+    private void buildTick(ServerLevel level, Village v, long t) {
+        if (v.siege || v.abandoned || v.pop == 0) return;
+        List<Villager> masons = level.getEntitiesOfClass(Villager.class, box(v, 40), x -> x.isAlive() && !x.isBaby() && prof(x).equals("mason"));
+        for (Villager m : masons) {
+            Task task = nextTask(level, v);
+            if (task == null) break;
+            v.lastBuild = t;
+            BlockPos p = task.pos();
+            CompoundTag d = m.getPersistentData();
+            if (m.distanceToSqr(p.getX() + 0.5, p.getY() + 0.5, p.getZ() + 0.5) > 400) {
+                // слишком далеко — идём к месту стройки, а если застряли, переносимся рядом
+                walk(m, p.above(), 0.8F);
+                int stall = d.getInt("sv_st") + 1;
+                d.putInt("sv_st", stall);
+                if (stall > 40) {
+                    d.putInt("sv_st", 0);
+                    BlockPos g = surface(level, p.getX(), p.getZ());
+                    m.teleportTo(g.getX() + 0.5, g.getY(), g.getZ() + 0.5);
                 }
-                say(level, v.center, "Бункер готов! Серый бетон, 32 кровати, 2 стака картошки в запасе.");
+                continue;
             }
+            d.putInt("sv_st", 0);
+            m.getLookControl().setLookAt(p.getX() + 0.5, p.getY() + 0.5, p.getZ() + 0.5);
+            BlockState cur = level.getBlockState(p);
+            if (!cur.isAir() && !cur.canBeReplaced() && cur.getDestroySpeed(level, p) >= 0) {
+                // препятствие (дерево, камень, лист...) — ломаем как игрок, блок ставим следующим ходом
+                setHandItem(m, new ItemStack(Items.IRON_PICKAXE));
+                level.destroyBlock(p, true);
+                m.swing(InteractionHand.MAIN_HAND);
+                continue;
+            }
+            Item it = task.st().getBlock().asItem();
+            setHandItem(m, new ItemStack(it == Items.AIR ? Items.IRON_PICKAXE : it));
+            level.setBlock(p, task.st(), 3);
+            m.swing(InteractionHand.MAIN_HAND);
+            level.playSound(null, p, task.st().getSoundType().getPlaceSound(), SoundSource.BLOCKS, 0.8F, 1F);
+            task.commit().run();
         }
     }
 
-    /** Строит настоящий деревенский домик слой за слоем (чем больше каменщиков, тем быстрее). */
-    private void houseStep(ServerLevel level, Village v, List<Villager> masonList, int masons, long sec) {
-        if (sec % Math.max(1, 5 - masons) != 0) return;
-        int[] sl = Blueprints.HOUSE_SLOTS[v.houses];
-        BlockPos h0 = v.center.offset(sl[0], 0, sl[1]);
-        if (!level.hasChunkAt(h0.offset(3, 0, 3)) || !level.hasChunkAt(h0.offset(9, 0, 9))) return;
+    private static void setHandItem(Villager m, ItemStack stack) {
+        if (!m.getMainHandItem().is(stack.getItem())) {
+            m.setItemSlot(EquipmentSlot.MAINHAND, stack);
+            m.setDropChance(EquipmentSlot.MAINHAND, 0F);
+        }
+    }
+
+    private Task nextTask(ServerLevel level, Village v) {
+        for (int guard = 0; guard < 40; guard++) {
+            stepped = false;
+            Task t = pickTask(level, v);
+            if (t != null) return t;
+            if (!stepped) return null;
+        }
+        return null;
+    }
+
+    private Task pickTask(ServerLevel level, Village v) {
+        // дом на каждых двух жителей, плюс ещё один дом, когда жителей 15 (вместо офиса)
+        int wantHouses = Math.min(Blueprints.SLOTS.length, (v.pop + 1) / 2 + (v.pop >= 15 ? 1 : 0));
+        if (v.houses < wantHouses) return houseTask(level, v);
+        if (!v.fenceDone) return fenceTask(level, v);
+        if (v.pop >= 30 && !v.bunkerDone) return bunkerTask(level, v);
+        return null;
+    }
+
+    /** Случайные места: участки перемешаны по зерну деревни. */
+    private static int slotOf(Village v, int n) {
+        int len = Blueprints.SLOTS.length;
+        int[] perm = new int[len];
+        for (int i = 0; i < len; i++) perm[i] = i;
+        java.util.Random r = new java.util.Random(v.center.asLong());
+        for (int i = len - 1; i > 0; i--) { int j = r.nextInt(i + 1); int tmp = perm[i]; perm[i] = perm[j]; perm[j] = tmp; }
+        return perm[n % len];
+    }
+
+    private Task houseTask(ServerLevel level, Village v) {
+        int n = v.houses;
+        int[] cell = Blueprints.SLOTS[slotOf(v, n)];
+        BlockPos c0 = v.center.offset(cell[0], 0, cell[1]);
+        if (!level.hasChunkAt(c0.offset(5, 0, 5))) return null;
         if (v.houseY == NONE) {
-            v.houseY = level.getHeight(Heightmap.Types.MOTION_BLOCKING_NO_LEAVES, h0.getX() + 3, h0.getZ() + 3) - 1;
+            v.houseY = level.getHeight(Heightmap.Types.MOTION_BLOCKING_NO_LEAVES, c0.getX() + 5, c0.getZ() + 5);
             v.houseIdx = 0;
-            if (v.houses == 0) say(level, v.center, "Жители начали строить дома — деревня растёт!");
+            if (n == 0) say(level, v.center, "Жители начали строить дома — блок за блоком!");
         }
-        BlockPos base = new BlockPos(h0.getX(), v.houseY, h0.getZ());
-        for (Villager m : masonList) if (m.distanceToSqr(base.getX(), base.getY(), base.getZ()) > 100) walk(m, base.above(), 0.6F);
-
-        String biome = level.getBiome(base).unwrapKey().map(kk -> kk.location().getPath()).orElse("plains");
-        String style = biome.contains("desert") || biome.contains("badlands") ? "desert"
-                : biome.contains("savanna") ? "savanna"
-                : biome.contains("snow") || biome.contains("ice") || biome.contains("frozen") ? "snowy"
-                : biome.contains("taiga") ? "taiga" : "plains";
-        int count = style.equals("taiga") ? 5 : 8;
-        int k = 1 + Math.floorMod((int) (v.center.asLong() ^ (v.houses * 31L)), count);
-        ResourceLocation id = ResourceLocation.withDefaultNamespace("village/" + style + "/houses/" + style + "_small_house_" + k);
-
-        boolean done;
-        Optional<StructureTemplate> opt = level.getStructureManager().get(id);
-        if (opt.isPresent()) {
-            StructureTemplate t = opt.get();
-            Vec3i size = t.getSize();
-            if (v.houseIdx == 0) {
-                for (int x = 0; x < size.getX(); x++) for (int z = 0; z < size.getZ(); z++) {
-                    for (int dy = -4; dy < 0; dy++) {
-                        BlockPos q = base.offset(x, dy, z);
-                        if (!level.getBlockState(q).isFaceSturdy(level, q, Direction.UP)) level.setBlock(q, Blocks.COBBLESTONE.defaultBlockState(), 2);
-                    }
-                    for (int dy = 1; dy < size.getY() + 2; dy++) level.setBlock(base.offset(x, dy, z), Blocks.AIR.defaultBlockState(), 2);
-                }
+        BlockPos o = new BlockPos(c0.getX() + 1, v.houseY, c0.getZ() + 1);
+        int variant = new java.util.Random(v.center.asLong() * 31L + n).nextInt(Blueprints.HOUSE_VARIANTS);
+        String key = v.center.asLong() + "h" + n;
+        Blueprints.Plan plan = plans.computeIfAbsent(key, k -> Blueprints.house(o, variant));
+        int idx = v.houseIdx, scans = 0;
+        while (idx < plan.pos().length && scans++ < 4000) {
+            BlockPos p = plan.pos()[idx];
+            if (!level.hasChunkAt(p)) { v.houseIdx = idx; return null; }
+            if (level.getBlockState(p) != plan.st()[idx]) {
+                v.houseIdx = idx;
+                final int at = idx;
+                return new Task(p, plan.st()[idx], () -> v.houseIdx = at + 1);
             }
-            if (v.houseIdx < size.getY()) {
-                int ly = base.getY() + v.houseIdx;
-                BoundingBox box = new BoundingBox(base.getX(), ly, base.getZ(), base.getX() + size.getX() - 1, ly, base.getZ() + size.getZ() - 1);
-                StructurePlaceSettings settings = new StructurePlaceSettings().setBoundingBox(box).addProcessor(new BlockIgnoreProcessor(
-                        List.of(Blocks.AIR, Blocks.STRUCTURE_BLOCK, Blocks.JIGSAW, Blocks.STRUCTURE_VOID)));
-                t.placeInWorld(level, base, base, settings, level.random, 2);
-                v.houseIdx++;
-            }
-            done = v.houseIdx >= size.getY();
-        } else {
-            BlockPos ho = new BlockPos(h0.getX(), v.houseY + 1, h0.getZ());
-            String key = v.center.asLong() + "h" + v.houses;
-            Blueprints.Plan plan = plans.computeIfAbsent(key, kk -> Blueprints.house(ho));
-            v.houseIdx = run(level, plan, v.houseIdx, 40);
-            done = v.houseIdx >= plan.pos().length;
-            if (done) plans.remove(key);
+            idx++;
         }
-        if (done) {
+        v.houseIdx = idx;
+        if (idx >= plan.pos().length) {
+            plans.remove(key);
             v.houses++;
             v.houseIdx = 0;
             v.houseY = NONE;
+            stepped = true;
             say(level, v.center, "Построен дом №" + v.houses + ".");
         }
+        return null;
+    }
+
+    private static int groundY(ServerLevel level, int x, int z) {
+        int y = level.getHeight(Heightmap.Types.MOTION_BLOCKING_NO_LEAVES, x, z);
+        while (y > level.getMinBuildHeight() + 1) {
+            BlockState b = level.getBlockState(new BlockPos(x, y - 1, z));
+            if (b.is(BlockTags.WALLS) || b.is(Blocks.STONE_BRICKS) || b.is(Blocks.STONE_BRICK_SLAB) || b.is(Blocks.IRON_DOOR)) y--; else break;
+        }
+        return y;
+    }
+
+    /** Забор из каменных стен по периметру + 4 каменных ворот (арка из кирпича, железные створки открывают только жители). */
+    private Task fenceTask(ServerLevel level, Village v) {
+        int R = Blueprints.R, total = 8 * R, scans = 0;
+        BlockState wallState = Blocks.STONE_BRICK_WALL.defaultBlockState();
+        while (v.fenceIdx < total && scans++ < 800) {
+            int i = v.fenceIdx, off = i % (2 * R);
+            BlockPos g = Blueprints.ring(v.center, R, i);
+            if (!level.hasChunkAt(g)) return null;
+            if (Math.abs(off - R) <= 2) { v.fenceIdx++; continue; } // место под ворота
+            int y = groundY(level, g.getX(), g.getZ());
+            BlockPos p = new BlockPos(g.getX(), y, g.getZ());
+            if (level.getBlockState(p).is(Blocks.STONE_BRICK_WALL)) { v.fenceIdx++; continue; }
+            if (level.getBlockState(p.below()).isFaceSturdy(level, p.below(), Direction.UP)) {
+                final int at = i;
+                return new Task(p, wallState, () -> v.fenceIdx = at + 1);
+            }
+            v.fenceIdx++;
+        }
+        if (v.fenceIdx < total) return null;
+
+        Blueprints.Plan gx = plans.computeIfAbsent("gateX", k -> Blueprints.gate(true));
+        Blueprints.Plan gz = plans.computeIfAbsent("gateZ", k -> Blueprints.gate(false));
+        int len = gx.pos().length;
+        while (v.fenceIdx < total + 4 * len) {
+            int gi = v.fenceIdx - total, side = gi / len, k = gi % len;
+            Blueprints.Plan pl = side % 2 == 0 ? gx : gz;
+            BlockPos g = Blueprints.ring(v.center, R, side * 2 * R + R);
+            if (!level.hasChunkAt(g)) return null;
+            int y = groundY(level, g.getX(), g.getZ());
+            BlockPos rel = pl.pos()[k];
+            BlockPos p = new BlockPos(g.getX() + rel.getX(), y + rel.getY(), g.getZ() + rel.getZ());
+            if (level.getBlockState(p) != pl.st()[k]) {
+                final int at = v.fenceIdx;
+                return new Task(p, pl.st()[k], () -> v.fenceIdx = at + 1);
+            }
+            v.fenceIdx++;
+        }
+        v.fenceDone = true;
+        stepped = true;
+        say(level, v.center, "Забор с каменными воротами готов!");
+        return null;
+    }
+
+    private Task bunkerTask(ServerLevel level, Village v) {
+        if (v.bunkerY == NONE) {
+            BlockPos probe = Blueprints.bunkerOrigin(v.center, 0);
+            if (!level.hasChunkAt(probe)) return null;
+            v.bunkerY = level.getHeight(Heightmap.Types.MOTION_BLOCKING_NO_LEAVES, probe.getX(), probe.getZ());
+            v.bunkerD = Blueprints.depthFor(v.bunkerY, level.getMinBuildHeight());
+            say(level, v.center, "Нас 30! Жители начали копать и строить бетонный бункер.");
+        }
+        BlockPos o = Blueprints.bunkerOrigin(v.center, v.bunkerY);
+        int dep = v.bunkerD;
+        String key = v.center.asLong() + "b";
+        Blueprints.Plan plan = plans.computeIfAbsent(key, k -> Blueprints.bunker(o, dep));
+        int idx = v.bunkerIdx, scans = 0;
+        while (idx < plan.pos().length && scans++ < 6000) {
+            BlockPos p = plan.pos()[idx];
+            if (!level.hasChunkAt(p)) { v.bunkerIdx = idx; return null; }
+            if (level.getBlockState(p) != plan.st()[idx]) {
+                v.bunkerIdx = idx;
+                final int at = idx;
+                return new Task(p, plan.st()[idx], () -> v.bunkerIdx = at + 1);
+            }
+            idx++;
+        }
+        v.bunkerIdx = idx;
+        if (idx >= plan.pos().length) {
+            v.bunkerDone = true;
+            plans.remove(key);
+            stepped = true;
+            if (level.getBlockEntity(Blueprints.bunkerChest(o, dep)) instanceof ChestBlockEntity ch) {
+                ch.setItem(0, new ItemStack(Items.POTATO, 64));
+                ch.setItem(1, new ItemStack(Items.POTATO, 64));
+            }
+            say(level, v.center, "Бункер готов! Серый бетон, проход 5x5, 32 кровати, 2 стака картошки.");
+        }
+        return null;
     }
 
     /** У каждого взрослого жителя есть работа. Профессии могут повторяться (рабочий блок не нужен). */
@@ -370,42 +462,6 @@ public class VillageEvents {
         }
     }
 
-    private int run(ServerLevel level, Blueprints.Plan plan, int idx, int budget) {
-        int scans = 0;
-        while (budget > 0 && idx < plan.pos().length && scans++ < 30000) {
-            BlockPos p = plan.pos()[idx];
-            if (!level.hasChunkAt(p)) break;
-            BlockState tgt = plan.st()[idx];
-            if (level.getBlockState(p) != tgt) { level.setBlock(p, tgt, 3); budget--; }
-            idx++;
-        }
-        return idx;
-    }
-
-    private BlockPos fenceStep(ServerLevel level, Village v, int budget) {
-        int R = Blueprints.R, total = 8 * R, scans = 0;
-        BlockPos last = null;
-        while (budget > 0 && v.fenceIdx < total && scans++ < 3000) {
-            int i = v.fenceIdx;
-            BlockPos g = Blueprints.ring(v.center, R, i);
-            if (!level.hasChunkAt(g)) break;
-            int y = level.getHeight(Heightmap.Types.MOTION_BLOCKING_NO_LEAVES, g.getX(), g.getZ());
-            BlockPos p = new BlockPos(g.getX(), y, g.getZ());
-            last = p;
-            if (level.getBlockState(p.below()).isFaceSturdy(level, p.below(), Direction.UP) && level.getBlockState(p).canBeReplaced()) {
-                boolean gate = (i % (2 * R)) == R;
-                int side = i / (2 * R);
-                BlockState s = gate
-                        ? Blocks.OAK_FENCE_GATE.defaultBlockState().setValue(FenceGateBlock.FACING, side % 2 == 0 ? Direction.NORTH : Direction.EAST)
-                        : Blocks.OAK_FENCE.defaultBlockState();
-                level.setBlock(p, s, 3);
-                budget--;
-            }
-            v.fenceIdx++;
-        }
-        return last;
-    }
-
     // =================== профессии ===================
     private void jobs(ServerLevel level, Village v, List<Villager> adults, long t) {
         long sec = t / 20;
@@ -421,7 +477,10 @@ public class VillageEvents {
                 case "librarian" -> { if (sec % 60 == 0) deposit(level, v, level.random.nextInt(4) == 0 ? new ItemStack(Items.BOOK) : new ItemStack(Items.PAPER, 4)); }
                 case "cartographer" -> { if (sec % 60 == 0) deposit(level, v, new ItemStack(Items.PAPER, 3)); }
                 case "leatherworker" -> { if (sec % 60 == 0) deposit(level, v, new ItemStack(Items.LEATHER, 2)); }
-                case "mason" -> { if (sec % 60 == 0) deposit(level, v, new ItemStack(Items.STONE_BRICKS, 8)); }
+                case "mason" -> {
+                    if (sec % 60 == 0) deposit(level, v, new ItemStack(Items.STONE_BRICKS, 8));
+                    if (t - v.lastBuild > 40 && !a.getMainHandItem().isEmpty()) a.setItemSlot(EquipmentSlot.MAINHAND, ItemStack.EMPTY);
+                }
                 case "butcher" -> butcher(level, v, a, animals, t);
                 case "fisherman" -> { if (sec % 40 == 0) { deposit(level, v, new ItemStack(Items.COOKED_COD, 2)); if (level.random.nextInt(3) == 0) deposit(level, v, new ItemStack(Items.STRING, 2)); } }
                 case "cleric" -> { if (sec % 5 == 0) heal(level, a); }
@@ -815,7 +874,6 @@ public class VillageEvents {
         else if (v.evac) first = pick(level, "Все в бункер!", "Быстрее, к железным дверям!", "Не отставайте!");
         else if (v.siege) first = pick(level, "Монстры у ворот!", "Армия, держим оборону!", "Не дайте им пройти!");
         else if (!v.fenceDone && level.random.nextInt(3) == 0) first = "Каменщики ещё достраивают забор по периметру.";
-        else if (pop >= 15 && !v.officeDone && level.random.nextInt(3) == 0) first = "Офис растёт на глазах, скоро заселимся!";
         else if (pop >= 30 && !v.bunkerDone && level.random.nextInt(3) == 0) first = "Бункер под землёй будет надёжнее любой стены.";
         else first = profLine(a, level.random);
         String reply = v.siege ? pick(level, "Я с тобой!", "Мы выстоим!", "Только бы не прорвались...")
@@ -839,12 +897,12 @@ public class VillageEvents {
             case "shepherd" -> pick(r, "Овечки жуют траву, шерсти будет много.", "Стадо растёт.");
             case "fisherman" -> pick(r, "Рыба сегодня клюёт отлично.", "Принёс свежий улов в сундук.");
             case "cleric" -> pick(r, "Если кто ранен — подходите, подлечу.", "Здоровье жителей — моя забота.");
-            case "mason" -> pick(r, "Камень к камню — и построим город.", "Забор, офис, бункер — всё будет.");
+            case "mason" -> pick(r, "Камень к камню — и построим город.", "Дом, забор, бункер — всё построим.");
             case "librarian" -> pick(r, "Записал в хронику: деревня растёт.", "Книг у нас скоро будет больше, чем жителей.");
             case "cartographer" -> pick(r, "Нарисовал карту окрестностей.", "За забором ещё много неизведанного.");
             case "toolsmith" -> pick(r, "Спустился в шахту — принёс руду в общий сундук.", "Кирка ещё крепкая, угля и железа хватит всем.", "В глубине видел блеск алмазов!");
             case "weaponsmith", "armorer", "fletcher" -> pick(r, "Оружие для армии — моя работа.", "Стрелы и клинки в порядке.");
-            default -> pick(r, "Хороший сегодня день.", "Игрок нам друг — пусть берёт еду из сундуков.", "Когда нас станет больше, построим офис.");
+            default -> pick(r, "Хороший сегодня день.", "Игрок нам друг — пусть берёт еду из сундуков.", "Когда нас станет больше, построим бункер.");
         };
     }
 
